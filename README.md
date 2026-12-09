@@ -45,7 +45,7 @@ Before crypto works:
 3. For decrypt / reply: every page of conversation events, including `meta.conversation_key_events`, and the signing keys of every sender (`get_users_public_keys`, up to 100 ids per call, all key versions).
 4. OAuth scopes that allow Chat (`dm.read` / `dm.write` on the connector that talks to X).
 5. For media: the MCP `chat_media_download` result for the conversation `id` and the attachment's `media_hash_key`, saved to a file. The tool returns the encrypted bytes base64-encoded (`{"content_type", "size_bytes", "encoding": "base64", "data"}`), up to 16 MiB.
-6. To send an image: the chat media upload tools `chat_media_upload_initialize`, `chat_media_upload_append` and `chat_media_upload_finalize`, which need the `media.write` scope.
+6. To send an image: the chat media upload tools `chat_media_upload_initialize`, `chat_media_upload_append` and `chat_media_upload_finalize`, which need the `media` scope.
 
 Conversation ids: the MCP conversation tools (`get_chat_conversation_events`, `send_chat_message`, `add_conversation_keys`, `chat_media_download`, …) take a 1:1 id only in its hyphen form, `111-222`, and reject the colon form that events carry, `111:222`. The helper's stdin takes either form. `session-encrypt` prints `id` in the hyphen form, and `prepare-media` prints `upload_conversation_id` in the colon form that the chat media upload tools take.
 

@@ -1415,7 +1415,7 @@ class DecryptMediaTest(unittest.TestCase):
     def test_each_media_that_cannot_be_decrypted_gets_an_error(self):
         event, blob = encrypted_media_message("AGgkIbPRTG")
         other_key = chat_xdk.Chat().encrypt_file_with_key(chat_xdk.EncryptFileWithKeyParams(PNG, os.urandom(32)))
-        forbidden = {"title": "Forbidden", "detail": "Missing required OAuth2 scopes: media.write"}
+        forbidden = {"title": "Forbidden", "detail": "Missing required OAuth2 scopes: media"}
         too_large = {**tool_result("Failed to read response body: length limit exceeded"), "isError": True}
         media = [
             {"media_hash_key": "AGgkIbPRTG", "input": self.saved("403.json", tool_result(forbidden))},
@@ -1430,7 +1430,7 @@ class DecryptMediaTest(unittest.TestCase):
         self.assertEqual(
             result["errors"],
             {
-                "0": "download failed: Missing required OAuth2 scopes: media.write",
+                "0": "download failed: Missing required OAuth2 scopes: media",
                 "1": "download failed: Failed to read response body: length limit exceeded",
                 "2": "not a chat_media_download result",
                 "3": result["errors"]["3"],
