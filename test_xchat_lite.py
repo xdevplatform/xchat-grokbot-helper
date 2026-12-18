@@ -207,7 +207,8 @@ def vector_message(text: str, **options) -> chat_xdk.SendPayload:
 def unsigned_encrypted_message_event(text: str) -> str:
     """A message encrypted under the vector conversation key, with its signature left out."""
     payload = vector_message(text)
-    return _message_event(base64.b64decode(payload.encoded_message_create_event), SENDER_ID, "1111:2222")
+    create = base64.b64decode(payload.encoded_message_create_event)
+    return _message_event(create, SENDER_ID, "1111:2222", event_id=payload.message_id)
 
 
 def entry_holder(variant: int, *fields: bytes) -> bytes:
@@ -365,7 +366,7 @@ class FakeKeyring:
 def setUpModule() -> None:
     """Keep every test away from the real keyring, ~/.config and the X API.
 
-    chatxdk reads its feature switches from api.x.com; with nothing answering, every chat sends v0.
+    chatxdk reads its feature switches from api.x.com; with nothing answering, every chat sends v1.
     """
     chat_xdk._native._feature_set_default_endpoint(OFFLINE_FEATURES)
     config = tempfile.TemporaryDirectory()
@@ -882,11 +883,22 @@ class OpenBoxTest(unittest.TestCase):
         self.assertIsNone(xchat_lite._open_box(key, bytes(box)))
 
 
-def sent_entities(fields: dict) -> list[tuple[int, int, int]]:
-    """(start, end, content variant) for each entity in an encrypt payload's message contents."""
+def sent_contents(fields: dict, sender_id: str) -> tuple[dict, dict]:
+    """An encrypt payload's message create event and its opened contents.
+
+    The contents are sealed with the vector conversation key (v0) or the per-message key derived from it (v1).
+    """
     key = base64.b64decode(VECTORS["conversation_key"])
     event, _ = xchat_lite._thrift_value(base64.b64decode(fields["encoded_message_create_event"]), 0, STRUCT)
+    if event.get(112) == 1:
+        key = hkdf32(key, b"xchat-message-key", f"{sender_id}:{fields['message_id']}".encode())
     contents, _ = xchat_lite._thrift_value(xchat_lite._open_box(key, event[100]), 0, STRUCT)
+    return event, contents
+
+
+def sent_entities(fields: dict) -> list[tuple[int, int, int]]:
+    """(start, end, content variant) for each entity in the vector sender's encrypt payload."""
+    _, contents = sent_contents(fields, SENDER_ID)
     contents = contents[1][1]
     return [(e[1], e[2], next(iter(e[3]))) for e in contents.get(2, [])]
 
@@ -986,10 +998,8 @@ def session_encrypt(*argv: str, **options) -> dict:
 
 
 def sent_create(fields: dict) -> tuple[dict, tuple[int, dict]]:
-    """An encrypt payload's message create event and its opened (entry variant, fields)."""
-    key = base64.b64decode(VECTORS["conversation_key"])
-    event, _ = xchat_lite._thrift_value(base64.b64decode(fields["encoded_message_create_event"]), 0, STRUCT)
-    holder, _ = xchat_lite._thrift_value(xchat_lite._open_box(key, event[100]), 0, STRUCT)
+    """A session-encrypt payload's message create event and its opened (entry variant, fields)."""
+    event, holder = sent_contents(fields, "2222")
     return event, next(iter(holder[1].items()))
 
 
@@ -1350,7 +1360,8 @@ def encrypted_media_message(media_hash_key: str) -> tuple[str, bytes]:
             conversation_key_version="1001",
         )
     )
-    return _message_event(base64.b64decode(payload.encoded_message_create_event), SENDER_ID, "1111:2222"), blob
+    create = base64.b64decode(payload.encoded_message_create_event)
+    return _message_event(create, SENDER_ID, "1111:2222", event_id=payload.message_id), blob
 
 
 def tool_text(blob: bytes, **overrides) -> dict:
@@ -1585,8 +1596,8 @@ class PrepareMediaTest(unittest.TestCase):
         self.assertNotIn("encrypt-media", script("--help").stdout)
 
 
-class FeatureServer:
-    """A local GET /2/chat/features that turns v1_send on for every chat pointed at it."""
+class V1OffFeatureServer:
+    """A local GET /2/chat/features that turns v1_send off for every chat pointed at it."""
 
     def __init__(self) -> None:
         import http.server
@@ -1594,7 +1605,7 @@ class FeatureServer:
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
-                body = b'{"features":{"v1_send":true}}'
+                body = b'{"features":{"v1_send":false}}'
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -1612,11 +1623,13 @@ class FeatureServer:
         self.server.server_close()
 
 
-def chat_sending_v1() -> chat_xdk.Chat:
-    """A chat for user 2222, as the CLI runs, once it sends v1 (signature version 10).
-
-    While it lives, chats created for the same user share its feature switches and send v1 at once.
-    """
+def turn_v1_off(test: unittest.TestCase) -> None:
+    """Have the X API's v1_send switch off for the rest of this test, so user 2222's sends go back to the
+    conversation key (v0, signature version 7)."""
+    server = V1OffFeatureServer()
+    test.addCleanup(server.close)
+    chat_xdk._native._feature_set_default_endpoint(server.url)
+    test.addCleanup(chat_xdk._native._feature_set_default_endpoint, OFFLINE_FEATURES)
     chat = vector_chat()
     chat.set_identity(chat_xdk.SetIdentityParams("2222", "1"))
     params = chat_xdk.EncryptMessageParams(
@@ -1624,20 +1637,10 @@ def chat_sending_v1() -> chat_xdk.Chat:
         conversation_key_version="1001",
     )
     deadline = time.monotonic() + 10
-    while chat.encrypt_message(params).signature_info.signature_version != "10":
+    while chat.encrypt_message(params).signature_info.signature_version != "7":
         if time.monotonic() > deadline:
-            raise AssertionError("the chat never turned v1 on")
+            raise AssertionError("the chat never turned v1 off")
         time.sleep(0.01)
-    return chat
-
-
-def turn_v1_on(test: unittest.TestCase) -> None:
-    """Have the X API's v1_send switch on for the rest of this test, so sends use per-message keys."""
-    server = FeatureServer()
-    test.addCleanup(server.close)
-    chat_xdk._native._feature_set_default_endpoint(server.url)
-    test.addCleanup(chat_xdk._native._feature_set_default_endpoint, OFFLINE_FEATURES)
-    test.v1_chat = chat_sending_v1()
 
 
 def received(fields: dict) -> str:
@@ -1647,9 +1650,6 @@ def received(fields: dict) -> str:
 
 
 class V1SendTest(unittest.TestCase):
-    def setUp(self) -> None:
-        turn_v1_on(self)
-
     def test_message_reply_reaction_and_edit_read_back(self):
         sent = {
             "message": session_encrypt(text="hello"),
@@ -1709,6 +1709,156 @@ class PrepareKeysTest(unittest.TestCase):
         self.assertEqual(len(out["add_conversation_keys"]["conversation_participant_keys"]), 2)
         self.assertTrue(out["encoded_message_create_event"])
 
+    CHATXDK_07_RESULT = {"conversation_key_version": "1", "conversation_participant_keys": [], "action_signatures": []}
+
+    def test_a_venv_still_on_chatxdk_07_prepares_keys_when_no_connected_app_is_involved(self):
+        body = xchat_lite._prep_to_add_keys(self.CHATXDK_07_RESULT, has_connected_apps=False)
+        self.assertEqual(body, self.CHATXDK_07_RESULT)
+
+    def test_a_venv_still_on_chatxdk_07_fails_when_a_connected_app_needs_a_copy(self):
+        with self.assertRaises(SystemExit) as raised:
+            xchat_lite._prep_to_add_keys(self.CHATXDK_07_RESULT, has_connected_apps=True)
+        self.assertIn("Rerun the install", str(raised.exception))
+
+
+def new_user(user_id: str, key_version: str) -> tuple[chat_xdk.Chat, dict]:
+    """A chat holding fresh keys for this user, and the user's get_users_public_keys entry."""
+    chat = chat_xdk.Chat()
+    keys = chat.generate_keypairs().public_key
+    chat.set_identity(chat_xdk.SetIdentityParams(user_id, key_version))
+    return chat, {
+        "user_id": user_id,
+        "public_key_version": key_version,
+        "public_key": keys.public_key,
+        "signing_public_key": keys.signing_public_key,
+        "identity_public_key_signature": keys.identity_public_key_signature,
+    }
+
+
+def connected_app(owner: dict, client_app_id: str = "555") -> dict:
+    """A connected_apps entry, as get_users_public_keys lists it, for an app this user owns."""
+    names = ("public_key", "public_key_version", "signing_public_key", "identity_public_key_signature")
+    return {"client_app_id": client_app_id, "owner_id": owner["user_id"], **{name: owner[name] for name in names}}
+
+
+def key_change_event(body: dict, sender_id: str = "2222", conversation_id: str = "1111:2222") -> str:
+    """The signed key change event a conversation holds once this add_conversation_keys body is posted."""
+    [action] = body["action_signatures"]
+    signed = action["message_event_signature"]
+    signature = _struct(
+        _text(1, signed["signature"]), _text(2, signed["public_key_version"]), _text(3, signed["signature_version"])
+    )
+    event = _struct(
+        _text(1, _fresh_sequence_id()),
+        _text(2, action["message_id"]),
+        _text(3, sender_id),
+        _text(4, conversation_id),
+        _text(6, "1700000000001"),
+        _field(STRUCT, 7, base64.b64decode(action["encoded_message_event_detail"])),
+        _field(STRUCT, 9, signature),
+    )
+    return base64.b64encode(event).decode()
+
+
+def app_key_copies(body: dict) -> list[tuple[str, str]]:
+    """(app owner id, owner key version) of each connected app copy in an add_conversation_keys body."""
+    return [(key["user_id"], key["public_key_version"]) for key in body.get("connected_app_conversation_keys", [])]
+
+
+APP_OWNER_ID = "9000"
+
+
+class ConnectedAppKeysTest(unittest.TestCase):
+    """User 1111 works through a connected app that APP_OWNER_ID owns, so each conversation key needs a
+    copy encrypted to that owner."""
+
+    def setUp(self) -> None:
+        self.owner_chat, owner = new_user(APP_OWNER_ID, "7")
+        self.me = mcp_key(user_id="2222")
+        self.brand = mcp_key(connected_apps=[connected_app(owner)])
+
+    def rotating_send(self) -> tuple[dict, list[str]]:
+        """A send on the vector thread, whose key has no copy for the app owner, and the thread's key
+        changes after it."""
+        sent = session_encrypt(text="hi", signing_keys=[self.me, self.brand])
+        return sent, [VECTORS["key_change_event"], key_change_event(sent["add_conversation_keys"])]
+
+    def test_prepare_keys_adds_a_copy_the_app_owner_can_open(self):
+        public_keys = {"data": [self.me, self.brand]}
+        body = run_cli("--juicebox", "{}", "prepare-keys", pin=PIN,
+                       stdin={"conversation_id": "1111-2222", "public_keys": public_keys})
+
+        self.assertEqual(app_key_copies(body), [(APP_OWNER_ID, "7")])
+        [copy] = body["connected_app_conversation_keys"]
+        self.assertEqual(
+            self.owner_chat.decrypt_conversation_key(copy["encrypted_conversation_key"]),
+            base64.b64decode(body["_local_conversation_key_b64"]),
+        )
+
+    def test_first_message_body_carries_the_copy(self):
+        out = run_cli("--juicebox", "{}", "session-encrypt", pin=PIN,
+                      stdin={"conversation_id": "1111-2222", "text": "hi",
+                             "prepare": {"public_keys": [self.me, self.brand]}})
+
+        self.assertEqual(app_key_copies(out["add_conversation_keys"]), [(APP_OWNER_ID, "7")])
+
+    def test_app_that_chat_xdk_skips_is_reported(self):
+        broken = {**self.brand["connected_apps"][0], "client_app_id": "666", "identity_public_key_signature": "AAAA"}
+        public_keys = [self.me, {**self.brand, "connected_apps": [broken]}]
+        skipped = [{"client_app_id": "666", "reason": "invalid key binding signature"}]
+
+        body = run_cli("--juicebox", "{}", "prepare-keys", pin=PIN,
+                       stdin={"conversation_id": "1111-2222", "public_keys": public_keys})
+        out = run_cli("--juicebox", "{}", "session-encrypt", pin=PIN,
+                      stdin={"conversation_id": "1111-2222", "text": "hi", "prepare": {"public_keys": public_keys}})
+
+        self.assertEqual((app_key_copies(body), body["_local_skipped_connected_apps"]), ([], skipped))
+        self.assertEqual((app_key_copies(out["add_conversation_keys"]), out["skipped_connected_apps"]), ([], skipped))
+
+    def test_send_rotates_a_key_the_app_owner_has_no_copy_of(self):
+        sent, key_events = self.rotating_send()
+
+        self.assertTrue(sent["needs_add_conversation_keys_before_send"])
+        self.assertEqual(app_key_copies(sent["add_conversation_keys"]), [(APP_OWNER_ID, "7")])
+        read = xchat_lite._decrypt(
+            self.owner_chat,
+            {"conversation_key_events": key_events[1:], "events": [received(sent)], "signing_keys": [self.me]},
+        )
+        self.assertEqual(texts(read), ["", "hi"])
+
+    def test_send_keeps_a_key_every_app_owner_has_a_copy_of(self):
+        rotated, key_events = self.rotating_send()
+
+        sent = session_encrypt(text="again", signing_keys=[self.me, self.brand], conversation_key_events=key_events)
+
+        self.assertNotIn("add_conversation_keys", sent)
+        self.assertNotIn("needs_add_conversation_keys_before_send", sent)
+        created, _ = xchat_lite._thrift_value(base64.b64decode(sent["encoded_message_create_event"]), 0, STRUCT)
+        self.assertEqual(created[101].decode(), rotated["add_conversation_keys"]["conversation_key_version"])
+
+    def test_send_rotates_a_key_copied_to_an_app_that_was_removed(self):
+        _, key_events = self.rotating_send()
+
+        sent = session_encrypt(text="bye", signing_keys=[self.me, mcp_key()], conversation_key_events=key_events)
+
+        self.assertTrue(sent["needs_add_conversation_keys_before_send"])
+        self.assertEqual(app_key_copies(sent["add_conversation_keys"]), [])
+
+    def test_send_that_must_rotate_needs_both_users_keys(self):
+        with self.assertRaises(SystemExit) as raised:
+            session_encrypt(text="hi", signing_keys=[self.brand])
+        self.assertIn("get_users_public_keys entries of both users", str(raised.exception))
+
+    def test_image_prepared_under_the_old_key_goes_out_under_the_rotated_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            photo = Path(tmp) / "photo.png"
+            photo.write_bytes(png(640, 480, 5000))
+            entry = {"media_hash_key": "AGgkIbPRTG", "input": str(photo), "conversation_key_version": "1001"}
+            sent = session_encrypt("--out-dir", tmp, text="look", media=[entry], signing_keys=[self.me, self.brand])
+
+        self.assertEqual(app_key_copies(sent["add_conversation_keys"]), [(APP_OWNER_ID, "7")])
+        self.assertEqual([item["media_hash_key"] for item in sent["media"]], ["AGgkIbPRTG"])
+
 
 class SessionEncryptMediaTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -1734,6 +1884,8 @@ class SessionEncryptMediaTest(unittest.TestCase):
         self.assertTrue(fields["message_id"])
         total_bytes = chat_xdk.encrypted_file_size(5000)
         sha256 = hashlib.sha256(self.photo.read_bytes()).digest()
+        # Under per-message keys (v1) chat-xdk gives each attachment an id (7) that its file key derives from.
+        self.assertTrue(attachment[1].pop(7))
         self.assertEqual(
             attachment[1],
             {1: b"AGgkIbPRTG", 2: {1: 640, 2: 480}, 3: 1, 5: total_bytes, 6: b"photo.png", 11: sha256},
@@ -1823,27 +1975,28 @@ class SessionEncryptMediaTest(unittest.TestCase):
         return sent, created, Path(result["media"][0]["path"]).read_bytes()
 
     def test_upload_reads_back_with_decrypt_media(self):
-        image = png(640, 480, 70_000)
-        sent, created, read_back = self.send_and_read_back(image)
-
-        self.assertEqual(read_back, image)
-        self.assertNotIn(112, created)
-        self.assertTrue(sent["xdk_version"])
-
-    def test_upload_reads_back_when_the_x_api_turns_v1_on(self):
         # Under per-message keys (v1) each file's key is derived from its message and attachment,
         # which is why session-encrypt, not prepare-media, encrypts it.
-        turn_v1_on(self)
         image = png(640, 480, 70_000)
         sent, created, read_back = self.send_and_read_back(image)
 
         self.assertEqual(created.get(112), 1, "the message was not sent with a per-message key")
         self.assertEqual(read_back, image)
+        self.assertTrue(sent["xdk_version"])
         key = base64.b64decode(VECTORS["conversation_key"])
         with self.assertRaises(chat_xdk.DecryptionError):
             chat_xdk.Chat().decrypt_file_with_key(
                 chat_xdk.DecryptFileWithKeyParams(parts_bytes(sent["media"][0]), key)
             )
+
+
+    def test_upload_reads_back_when_the_x_api_turns_v1_off(self):
+        turn_v1_off(self)
+        image = png(640, 480, 70_000)
+        _, created, read_back = self.send_and_read_back(image)
+
+        self.assertNotIn(112, created, "the message was sent with a per-message key")
+        self.assertEqual(read_back, image)
 
 
 if __name__ == "__main__":

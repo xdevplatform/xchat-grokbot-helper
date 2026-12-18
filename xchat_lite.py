@@ -4,8 +4,8 @@
 Network stays on the X connector MCP. This process only unlocks Juicebox
 keys (or loads a saved key) and encrypts/decrypts; chatxdk itself also reads
 the X API's feature switches with an anonymous GET of
-https://api.x.com/2/chat/features (blocked: sends stay v0). Never print PIN,
-private keys, or juicebox tokens.
+https://api.x.com/2/chat/features (sends are v1 unless it turns v1_send off).
+Never print PIN, private keys, or juicebox tokens.
 
 Env:
   CHAT_PIN              Juicebox PIN (secret-request → env; never echo)
@@ -45,9 +45,12 @@ CLI:
                           #         and conversation_key_version; errors keyed by media index
                           # Nothing is encrypted yet: session-encrypt's media encrypts each image
   prepare-keys            # stdin: {"public_keys":[...], "conversation_id"?}
-                          # public_keys entries: user_id, public_key (identity) or identity_public_key,
-                          #                      public_key_version (or key_version)
-                          # stdout: add_conversation_keys body fields (+ optional _local_conversation_key)
+                          # public_keys: both users' get_users_public_keys entries, as returned. Each needs
+                          #              user_id, public_key (identity) or identity_public_key, and
+                          #              public_key_version (or key_version); connected_apps adds a key
+                          #              copy for each app's owner
+                          # stdout: the add_conversation_keys body, with connected_app_conversation_keys
+                          #         when a user has a connected app (+ local-only _local_* fields)
   encrypt CONV_ID TEXT    # needs conversation key in cache OR pass --from-decrypt/--from-prepare
                           # encrypt and session-encrypt mark URLs, emails, @mentions, #hashtags and
                           # $cashtags as rich-text entities
@@ -56,8 +59,10 @@ CLI:
                           #   "conversation_id": "...",
                           #   "text": "...",
                           #   "events": [...],              # optional: decrypt to warm cache
-                          #   "signing_keys": [...],        # with events
-                          #   "prepare": {"public_keys":[...], "conversation_id"?}  # optional first-contact
+                          #   "signing_keys": [...],        # with events; in a 1:1 also both users'
+                          #                                 # current get_users_public_keys entries
+                          #   "prepare": {"public_keys":[...], "conversation_id"?}  # optional: first contact,
+                          #                                 # or a new key after recipient-key-changed
                           #   "reply_to": "SEQ_OR_MESSAGE_ID",   # optional: reply to a message in events
                           #   "edit": "SEQ_OR_MESSAGE_ID",       # optional: text replaces that message's text
                           #   "reaction": {"target": "SEQ_OR_MESSAGE_ID", "emoji": "👍", "remove"?: true},
@@ -75,6 +80,9 @@ CLI:
                           #         media for chat_media_upload_append), each image encrypted from the
                           #         message
                           # stdout "id" is the conversation id in the hyphen form send_chat_message takes
+                          # stdout with prepare, or when a 1:1 key's connected app copies are out of date,
+                          #         adds add_conversation_keys (post it as is before send_chat_message),
+                          #         needs_add_conversation_keys_before_send and any skipped_connected_apps
 """
 
 from __future__ import annotations
@@ -375,17 +383,52 @@ def _normalize_conversation_keys(raw: Any) -> dict[str, Any]:
     return {str(k): _b64(v) for k, v in raw.items()}
 
 
-def _prep_to_add_keys(prep: dict[str, Any]) -> dict[str, Any]:
-    """add_conversation_keys body fields of a prepared key change, which chat-xdk names as the request does."""
-    out: dict[str, Any] = {
-        "conversation_key_version": str(prep.get("conversation_key_version") or ""),
-        "conversation_participant_keys": prep.get("conversation_participant_keys") or [],
-        "action_signatures": prep.get("action_signatures") or [],
-    }
-    # Local-only hint for same-process encrypt; strip before MCP if you copy by hand
+def _prep_to_add_keys(prep: dict[str, Any], has_connected_apps: bool) -> dict[str, Any]:
+    """The add_conversation_keys body chat-xdk built for a prepared key change, plus local-only fields.
+
+    The body has connected_app_conversation_keys when a participant works through a connected app.
+    """
+    if isinstance(prep.get("request_body"), dict):
+        out: dict[str, Any] = dict(prep["request_body"])
+    elif has_connected_apps:
+        raise SystemExit(
+            "a participant works through a connected app, and the installed chatxdk is too old to give "
+            "the app a copy of the conversation key: X would refuse the upload. Rerun the install line "
+            "in the README."
+        )
+    else:
+        # A venv built from an earlier requirements.txt stays in use until it is rebuilt. Its chatxdk
+        # builds no body, and the fields it returns are the whole body when no connected app is involved.
+        out = {
+            "conversation_key_version": str(prep.get("conversation_key_version") or ""),
+            "conversation_participant_keys": prep.get("conversation_participant_keys") or [],
+            "action_signatures": prep.get("action_signatures") or [],
+        }
+    # Local-only fields; strip before MCP if you copy by hand
     if prep.get("conversation_key") is not None:
         out["_local_conversation_key_b64"] = _b64(prep["conversation_key"])
+    if prep.get("skipped_connected_apps"):
+        out["_local_skipped_connected_apps"] = prep["skipped_connected_apps"]
     return out
+
+
+def _prepare_key_change(
+    chat: Chat, public_keys: list[dict[str, Any]], conversation_id: Any
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """A new conversation key for these users: its add_conversation_keys fields, and the key as encrypt options."""
+    params = ConversationKeyChangeParams(public_keys, conversation_id=conversation_id)
+    prep = _as_dict(chat.prepare_conversation_key_change(params))
+    enc_kwargs: dict[str, Any] = {}
+    if prep.get("conversation_key") is not None:
+        enc_kwargs["conversation_key"] = (
+            prep["conversation_key"]
+            if isinstance(prep["conversation_key"], (bytes, bytearray))
+            else base64.b64decode(prep["conversation_key"])
+        )
+    if prep.get("conversation_key_version") is not None:
+        enc_kwargs["conversation_key_version"] = str(prep["conversation_key_version"])
+    has_connected_apps = any(key.get("connected_apps") for key in public_keys)
+    return _prep_to_add_keys(prep, has_connected_apps), enc_kwargs
 
 
 def _canonical_conversation_id(conversation_id: str, user_id: str) -> str:
@@ -591,9 +634,11 @@ def _encrypt_action(
             EncryptMessageParams(conversation_id, text, entities=entities, **options, **enc_kwargs)
         )
         action = {"action": "message"}
+    # session-encrypt passes a conversation key only when this run made it; the images are encrypted under it below.
+    made_key_here = "conversation_key" in enc_kwargs
     for entry in media:
         version = _scalar(entry.get("conversation_key_version"))
-        if version and version != payload.conversation_key_version:
+        if version and not made_key_here and version != payload.conversation_key_version:
             raise SystemExit(
                 f"the image was prepared under conversation key {version}, but the message is under "
                 f"{payload.conversation_key_version}; run prepare-media again with the same events "
@@ -679,7 +724,7 @@ def _key_entries(raw: Any, owner: str = "") -> list[tuple[Any, str]]:
     return [(raw, owner)]
 
 
-def _signing_key_entry(entry: Any, owner: str) -> tuple[dict[str, str] | None, str, str]:
+def _signing_key_entry(entry: Any, owner: str) -> tuple[dict[str, Any] | None, str, str]:
     """Map one key entry to the SDK signing-key shape: (key or None, user id, skip reason).
 
     MCP entries name the identity key `public_key` and the signing key
@@ -713,10 +758,13 @@ def _signing_key_entry(entry: Any, owner: str) -> tuple[dict[str, str] | None, s
     missing = [labels.get(name, name) for name, value in key.items() if not value]
     if missing:
         return None, user_id, "missing " + ", ".join(missing)
+    # chat-xdk checks an event a connected app signed for the user against that app's keys.
+    if isinstance(entry.get("connected_apps"), list):
+        key["connected_apps"] = entry["connected_apps"]
     return key, user_id, ""
 
 
-def _binding_verifies(chat: Chat, key: dict[str, str]) -> bool:
+def _binding_verifies(chat: Chat, key: dict[str, Any]) -> bool:
     try:
         return bool(
             chat.verify_key_binding(
@@ -727,9 +775,9 @@ def _binding_verifies(chat: Chat, key: dict[str, str]) -> bool:
         return False
 
 
-def _signing_keys(chat: Chat, raw: Any) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+def _signing_keys(chat: Chat, raw: Any) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     """Normalize signing keys, skipping incomplete entries and ones whose identity binding fails."""
-    keys: list[dict[str, str]] = []
+    keys: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
     for entry, owner in _key_entries(raw or []):
         key, user_id, reason = _signing_key_entry(entry, owner)
@@ -742,23 +790,109 @@ def _signing_keys(chat: Chat, raw: Any) -> tuple[list[dict[str, str]], list[dict
     return keys, skipped
 
 
-def _public_key_inputs(raw: Any) -> list[dict[str, str]]:
-    """prepare's public_keys in chat-xdk's shape: user_id, identity_public_key, public_key_version.
+def _public_key_inputs(raw: Any) -> list[dict[str, Any]]:
+    """prepare's public_keys in chat-xdk's shape: user_id, identity_public_key, public_key_version, connected_apps.
 
-    Also takes the get_users_public_keys names (identity key as public_key) and key_version.
+    Takes get_users_public_keys entries as returned (identity key as public_key), in a list or as the
+    whole response, and chat-xdk's own names; key_version also names public_key_version. An entry's
+    connected_apps stays: chat-xdk encrypts a copy of the conversation key to each app's owner.
     """
     inputs = []
-    for entry in raw if isinstance(raw, list) else []:
+    for entry, owner in _key_entries(raw or []):
         if not isinstance(entry, dict):
             raise SystemExit("each public_keys entry needs user_id, public_key and public_key_version")
-        inputs.append(
-            {
-                "user_id": _scalar(entry.get("user_id")),
-                "identity_public_key": _scalar(entry.get("identity_public_key") or entry.get("public_key")),
-                "public_key_version": _scalar(entry.get("public_key_version") or entry.get("key_version")),
-            }
-        )
+        key: dict[str, Any] = {
+            "user_id": _scalar(entry.get("user_id")) or owner,
+            "identity_public_key": _scalar(entry.get("identity_public_key") or entry.get("public_key")),
+            "public_key_version": _scalar(entry.get("public_key_version") or entry.get("key_version")),
+        }
+        if isinstance(entry.get("connected_apps"), list):
+            key["connected_apps"] = entry["connected_apps"]
+        inputs.append(key)
     return inputs
+
+
+def _key_version_number(version: str) -> int:
+    return int(version) if version.isdigit() else -1
+
+
+def _connected_app_key_versions(chat: Chat, keys: list[dict[str, Any]]) -> dict[str, str]:
+    """App owner id to key version, for the conversation key copies chat-xdk makes from these users' entries.
+
+    As chat-xdk's prepare_conversation_key_change picks them: per owner, the newest connected app key
+    whose own key binding verifies.
+    """
+    versions: dict[str, str] = {}
+    for app in (app for key in keys for app in key.get("connected_apps") or [] if isinstance(app, dict)):
+        owner, version = _scalar(app.get("owner_id")), _scalar(app.get("public_key_version"))
+        binding = {
+            "identity_public_key": _scalar(app.get("public_key")),
+            "public_key": _scalar(app.get("signing_public_key")),
+            "identity_public_key_signature": _scalar(app.get("identity_public_key_signature")),
+        }
+        if not (owner.isdigit() and version.isdigit() and all(binding.values()) and _binding_verifies(chat, binding)):
+            continue
+        if owner not in versions or int(version) > int(versions[owner]):
+            versions[owner] = version
+    return versions
+
+
+def _connected_app_rotation(
+    chat: Chat, user_id: str, conversation_id: Any, decrypted: dict[str, Any], signing_keys: Any
+) -> list[dict[str, Any]] | None:
+    """Public keys to rotate a 1:1 conversation's key with, when its connected app copies are out of date.
+
+    X refuses a send (400, problem recipient-key-changed) while the latest conversation key lacks a
+    copy for the owner of a participant's connected app, or still has one for an app that is gone or
+    has a newer key. This compares the latest verified key change with both users' newest entries in
+    signing_keys, and gives None when the copies match or when there is too little to tell.
+    """
+    pair = re.fullmatch(r"([0-9]+):([0-9]+)", _canonical_conversation_id(_scalar(conversation_id), user_id))
+    latest = decrypted["conversation_keys"].get("latest_version")
+    key_change = next(
+        (
+            message["event"]
+            for message in decrypted["messages"]
+            if message["event"].get("type") == "KeyChange"
+            and message.get("status") == "verified"
+            and message["event"].get("conversation_key_version") == latest
+        ),
+        None,
+    )
+    if not pair or pair[1] == pair[2] or not latest or key_change is None:
+        return None
+    newest: dict[str, dict[str, Any]] = {}
+    for key in _signing_keys(chat, signing_keys)[0]:
+        current = newest.get(key["user_id"])
+        if current is None or _key_version_number(key["public_key_version"]) > _key_version_number(
+            current["public_key_version"]
+        ):
+            newest[key["user_id"]] = key
+    known = [newest[participant] for participant in pair.groups() if participant in newest]
+    expected = _connected_app_key_versions(chat, known)
+    stored = {
+        _scalar(copy.get("user_id")): _scalar(copy.get("public_key_version"))
+        for copy in key_change.get("connected_app_conversation_keys") or []
+    }
+    if len(known) < 2:
+        if all(stored.get(owner) == version for owner, version in expected.items()):
+            return None
+        raise SystemExit(
+            "the conversation key has no current copy for a participant's connected app, so X would refuse this "
+            "send. Pass the get_users_public_keys entries of both users in the conversation, as returned, in "
+            "signing_keys; session-encrypt then makes a new conversation key."
+        )
+    if stored == expected:
+        return None
+    return [
+        {
+            "user_id": key["user_id"],
+            "identity_public_key": key["identity_public_key"],
+            "public_key_version": key["public_key_version"],
+            "connected_apps": key.get("connected_apps") or [],
+        }
+        for key in known
+    ]
 
 
 _THRIFT_FIXED_FORMATS = {2: ">?", 3: ">b", 4: ">d", 6: ">h", 8: ">i", 10: ">q"}
@@ -1795,10 +1929,8 @@ def cmd_encrypt(args: argparse.Namespace) -> None:
 def cmd_prepare_keys(args: argparse.Namespace) -> None:
     body = _stdin_json()
     chat, _ = _session_from_env(args)
-    params = ConversationKeyChangeParams(
-        _public_key_inputs(body.get("public_keys")), conversation_id=body.get("conversation_id")
-    )
-    print(json.dumps(_prep_to_add_keys(_as_dict(chat.prepare_conversation_key_change(params)))))
+    add_keys, _ = _prepare_key_change(chat, _public_key_inputs(body.get("public_keys")), body.get("conversation_id"))
+    print(json.dumps(add_keys))
 
 
 def cmd_session_encrypt(args: argparse.Namespace) -> None:
@@ -1817,20 +1949,11 @@ def cmd_session_encrypt(args: argparse.Namespace) -> None:
     prepared_add = None
     enc_kwargs: dict[str, Any] = {}
     if prepare_body:
-        params = ConversationKeyChangeParams(
+        prepared_add, enc_kwargs = _prepare_key_change(
+            chat,
             _public_key_inputs(prepare_body.get("public_keys")),
-            conversation_id=prepare_body.get("conversation_id") or conversation_id,
+            prepare_body.get("conversation_id") or conversation_id,
         )
-        prep = _as_dict(chat.prepare_conversation_key_change(params))
-        prepared_add = _prep_to_add_keys(prep)
-        if prep.get("conversation_key") is not None:
-            enc_kwargs["conversation_key"] = (
-                prep["conversation_key"]
-                if isinstance(prep["conversation_key"], (bytes, bytearray))
-                else base64.b64decode(prep["conversation_key"])
-            )
-        if prep.get("conversation_key_version") is not None:
-            enc_kwargs["conversation_key_version"] = str(prep["conversation_key_version"])
 
     # Optional: decrypt to warm set_cache_keys for existing threads
     decrypt_summary = None
@@ -1842,6 +1965,10 @@ def cmd_session_encrypt(args: argparse.Namespace) -> None:
             "types": [m["event"].get("type") for m in result["messages"][:20]],
             "error_count": len(result["errors"]),
         }
+        if prepared_add is None:
+            rotation = _connected_app_rotation(chat, user_id, conversation_id, result, body.get("signing_keys"))
+            if rotation:
+                prepared_add, enc_kwargs = _prepare_key_change(chat, rotation, conversation_id)
 
     try:
         send_fields = _encrypt_action(
@@ -1863,12 +1990,14 @@ def cmd_session_encrypt(args: argparse.Namespace) -> None:
         **send_fields,
     }
     if prepared_add is not None:
-        # Caller must POST add_conversation_keys BEFORE send_chat_message for first contact
+        # Caller must POST add_conversation_keys BEFORE send_chat_message: first contact, or a rotated key
         add_for_mcp = {
             k: v for k, v in prepared_add.items() if not k.startswith("_local_")
         }
         out["add_conversation_keys"] = add_for_mcp
         out["needs_add_conversation_keys_before_send"] = True
+        if prepared_add.get("_local_skipped_connected_apps"):
+            out["skipped_connected_apps"] = prepared_add["_local_skipped_connected_apps"]
     if decrypt_summary is not None:
         out["decrypt_summary"] = decrypt_summary
     print(json.dumps(out, ensure_ascii=False))
