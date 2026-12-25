@@ -165,6 +165,8 @@ Output `id` is the conversation id in the hyphen form (`111-222`) that `send_cha
 
 Both `encrypt` and `session-encrypt` mark every `http://` or `https://` URL, email address, `@mention`, `#hashtag` and `$cashtag` in the text as a rich-text entity, as the X apps do, so they render as links.
 
+Both refuse text that holds an emoji or other character as code text, such as `U0001F384` or `\U0001F381\U0001F384`, and name the characters to write instead. `--allow-raw-unicode` sends such text as it is.
+
 - **Reply, react, edit:** add one of `"reply_to": ID`, `"reaction": {"target": ID, "emoji": "👍", "remove"?: true}` or `"edit": ID` (with `text` as the new text). `ID` is the sequence id or message id of a message in `events`, which the helper needs to build the reply preview or name the target. A reaction needs no `text`. Output adds `action` (`message`, `reply`, `reaction`, `reaction_removed` or `edit`) and `target_sequence_id`. Send it with `send_chat_message` like any message. Give a new message a few seconds to arrive before editing it.
 - **Message options:** `attachments` (chat-xdk descriptors), `ttl_msec` and `should_notify` pass through to chat-xdk for a message or a reply.
 - **Images:** `media` lists images whose upload was initialized, each with its `media_hash_key` and `input`. A message or reply can carry them, with or without `text`. `session-encrypt` encrypts each one from the message into upload parts. See [Send an image](#send-an-image).

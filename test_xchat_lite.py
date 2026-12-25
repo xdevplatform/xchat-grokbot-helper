@@ -1054,6 +1054,94 @@ class SessionEncryptActionTest(unittest.TestCase):
             with self.subTest(conversation_id=conversation_id):
                 self.assertEqual(session_encrypt(conversation_id=conversation_id, text="hi")["id"], "1111-2222")
 
+    def test_rejects_unexpanded_unicode_escapes_and_names_literal_char(self):
+        cases = (
+            ("Wishing you a very merry Christmas! U0001F384", "U0001F384", "🎄"),
+            (r"Wishing you a very merry Christmas! \U0001F384", r"\U0001F384", "🎄"),
+            (r"Merry Christmas \uD83C\uDF84", r"\uD83C\uDF84", "🎄"),
+            (r"Merry Christmas \u{1F384}", r"\u{1F384}", "🎄"),
+        )
+        for text, token, expected_char in cases:
+            with self.subTest(text=text), self.assertRaises(SystemExit) as raised:
+                session_encrypt(text=text)
+            message = str(raised.exception)
+            self.assertIn(token, message)
+            self.assertIn(expected_char, message)
+            self.assertIn("--allow-raw-unicode", message)
+
+    def test_rejects_back_to_back_unicode_escapes_and_names_every_char(self):
+        cases = (
+            ("Merry Christmas U0001F381U0001F384", "U0001F381U0001F384", "🎁🎄"),
+            ("Go U0001F1FAU0001F1F8!", "U0001F1FAU0001F1F8", "🇺🇸"),
+            ("Nice U0001F44DU0001F3FD", "U0001F44DU0001F3FD", "👍🏽"),
+            ("Love U00002764U0000FE0F", "U00002764U0000FE0F", "❤️"),
+            ("Love U00002764U0000FE0FU0001F384", "U00002764U0000FE0FU0001F384", "❤️🎄"),
+            (r"Merry Christmas \U0001F381\U0001F384", r"\U0001F381\U0001F384", "🎁🎄"),
+            (r"Merry Christmas \uD83C\uDF81\uD83C\uDF84", r"\uD83C\uDF81\uD83C\uDF84", "🎁🎄"),
+            (r"Merry Christmas \u{1F381}\u{1F384}", r"\u{1F381}\u{1F384}", "🎁🎄"),
+        )
+        for text, codes, expected_chars in cases:
+            with self.subTest(text=text), self.assertRaises(SystemExit) as raised:
+                session_encrypt(text=text)
+            self.assertIn(f"({codes}, which is {expected_chars})", str(raised.exception))
+
+    def test_rejects_the_code_of_an_older_emoji_but_not_an_identifier(self):
+        for text, code, expected_char in (
+            ("Love U00002764", "U00002764", "❤"),
+            ("Order U00001234 shipped U00002705", "U00002705", "✅"),
+            ("Sunny U00002600", "U00002600", "☀"),
+        ):
+            with self.subTest(text=text), self.assertRaises(SystemExit) as raised:
+                session_encrypt(text=text)
+            self.assertIn(f"({code}, which is {expected_char})", str(raised.exception))
+
+        text = "Order U00001234, U00002500 and SKU00002764 shipped"
+        self.assertEqual(sent_create(session_encrypt(text=text))[1][1][1], text.encode())
+
+    def test_rejects_unexpanded_unicode_escape_in_reaction_and_encrypt_cli(self):
+        with self.assertRaises(SystemExit) as raised:
+            session_encrypt(reaction={"target": "1", "emoji": "U0001F384"})
+        self.assertIn("🎄", str(raised.exception))
+
+        with self.assertRaises(SystemExit) as raised:
+            run_cli(
+                "--juicebox",
+                "{}",
+                "encrypt",
+                "1111:2222",
+                "Merry Christmas! U0001F384",
+                pin=PIN,
+            )
+        self.assertIn("U0001F384", str(raised.exception))
+        self.assertIn("🎄", str(raised.exception))
+
+    def test_allows_literal_emoji_identifiers_and_explicit_allow_raw_unicode(self):
+        literal = session_encrypt(text="Wishing you a very merry Christmas! 🎄")
+        self.assertEqual(sent_create(literal)[1][1][1], "Wishing you a very merry Christmas! 🎄".encode())
+
+        embedded = session_encrypt(text="Order SKU0001F384 and U00001234 shipped")
+        self.assertEqual(
+            sent_create(embedded)[1][1][1],
+            b"Order SKU0001F384 and U00001234 shipped",
+        )
+
+        allowed_body = session_encrypt(
+            text="I had to google U0001F384",
+            allow_raw_unicode=True,
+        )
+        self.assertEqual(sent_create(allowed_body)[1][1][1], b"I had to google U0001F384")
+
+        thread = encrypted_thread([SDK_KEY])
+        allowed_cli = run_cli(
+            "--juicebox",
+            "{}",
+            "session-encrypt",
+            "--allow-raw-unicode",
+            pin=PIN,
+            stdin={"conversation_id": "1111:2222", "text": "I had to google U0001F384", **thread},
+        )
+        self.assertEqual(sent_create(allowed_cli)[1][1][1], b"I had to google U0001F384")
+
 
 class StdinShapeTest(unittest.TestCase):
     def run_command(self, command: str, stdin) -> dict:
