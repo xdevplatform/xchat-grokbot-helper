@@ -528,6 +528,51 @@ def _text_entities(text: str) -> list[tuple[int, int, str]]:
     return sorted(spans)
 
 
+_RAW_UNICODE_ESCAPE = re.compile(
+    r"\\U(?:000[0-9A-Fa-f]{5}|0010[0-9A-Fa-f]{4})"
+    r"|(?<![A-Za-z0-9_])U00(?:0[1-9A-Fa-f]|10)[0-9A-Fa-f]{4}(?![A-Za-z0-9_])"
+    r"|\\u[Dd][89ABab][0-9A-Fa-f]{2}\\u[Dd][CDEFcdef][0-9A-Fa-f]{2}"
+    r"|\\u\{(?:0?[0-9A-Fa-f]{4,5}|10[0-9A-Fa-f]{4})\}"
+)
+
+
+def _decode_raw_unicode_escape(token: str) -> str | None:
+    if token.startswith("\\u{") and token.endswith("}"):
+        code_point = int(token[3:-1], 16)
+    elif token.startswith(("\\u", "\\U")) and len(token) == 12:
+        hi = int(token[2:6], 16)
+        lo = int(token[8:12], 16)
+        code_point = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+    else:
+        hex_digits = token[2:] if token.startswith("\\U") else token[1:]
+        code_point = int(hex_digits, 16)
+    if not (0x20 <= code_point <= 0x10FFFF) or (0xD800 <= code_point <= 0xDFFF):
+        return None
+    return chr(code_point)
+
+
+def _allows_raw_unicode(args: argparse.Namespace, body: dict[str, Any] | None = None) -> bool:
+    return bool(getattr(args, "allow_raw_unicode", False)) or (
+        body is not None and body.get("allow_raw_unicode") is True
+    )
+
+
+def _reject_raw_unicode_escapes(text: str, allow_raw_unicode: bool = False) -> None:
+    if allow_raw_unicode or not text:
+        return
+    match = _RAW_UNICODE_ESCAPE.search(text)
+    if match is None:
+        return
+    token = match.group(0)
+    decoded = _decode_raw_unicode_escape(token)
+    hint = f", which is {decoded}" if decoded is not None else ""
+    raise SystemExit(
+        f"text contains an unexpanded Unicode escape ({token}{hint}); pass the literal UTF-8 "
+        f"character in JSON stdin instead of \\U/\\u escape sequences, or pass "
+        f"--allow-raw-unicode to send it literally"
+    )
+
+
 def _encrypt_payload(chat: Chat, conversation_id: str, text: str, **kwargs: Any) -> dict[str, str]:
     # Without entities X Chat shows links, mentions and tags as plain text.
     if "entities" not in kwargs:
@@ -577,6 +622,7 @@ def _encrypt_action(
     enc_kwargs: dict[str, Any],
     out_dir: str = "",
     part_bytes: int = 0,
+    allow_raw_unicode: bool = False,
 ) -> dict[str, Any]:
     """Send fields for session-encrypt's message, reply, reaction or edit, with "action" added.
 
@@ -598,6 +644,7 @@ def _encrypt_action(
         emoji = _scalar(reaction.get("emoji"))
         if not emoji:
             raise SystemExit("reaction needs target and emoji")
+        _reject_raw_unicode_escapes(emoji, allow_raw_unicode)
         remove = reaction.get("remove") is True
         encrypt = chat.encrypt_remove_reaction if remove else chat.encrypt_add_reaction
         fields = _send_fields(encrypt(EncryptReactionParams(target["original_b64"], emoji, **enc_kwargs)))
@@ -609,6 +656,7 @@ def _encrypt_action(
         text = ""
     if not isinstance(text, str):
         raise SystemExit("stdin needs conversation_id and text")
+    _reject_raw_unicode_escapes(text, allow_raw_unicode)
     entities = _text_entities(text) or None
     if edit:
         target = _target_message(decrypted, edit)
@@ -1910,6 +1958,7 @@ def cmd_encrypt_media(args: argparse.Namespace) -> None:
 
 
 def cmd_encrypt(args: argparse.Namespace) -> None:
+    _reject_raw_unicode_escapes(args.text, _allows_raw_unicode(args))
     chat, _ = _session_from_env(args)
     kwargs: dict[str, Any] = {}
     if args.conversation_key_b64:
@@ -1970,9 +2019,10 @@ def cmd_session_encrypt(args: argparse.Namespace) -> None:
             if rotation:
                 prepared_add, enc_kwargs = _prepare_key_change(chat, rotation, conversation_id)
 
+    allow_raw_unicode = _allows_raw_unicode(args, body)
     try:
         send_fields = _encrypt_action(
-            chat, body, conversation_id, result, enc_kwargs, args.out_dir, args.part_bytes
+            chat, body, conversation_id, result, enc_kwargs, args.out_dir, args.part_bytes, allow_raw_unicode
         )
     except SystemExit:
         raise
@@ -2043,6 +2093,11 @@ def main() -> None:
     p_enc.add_argument("text")
     p_enc.add_argument("--conversation-key-b64", default="")
     p_enc.add_argument("--conversation-key-version", default="")
+    p_enc.add_argument(
+        "--allow-raw-unicode",
+        action="store_true",
+        help="Allow literal Unicode escape sequences such as U0001F384 in text",
+    )
     sub.add_parser(
         "prepare-keys",
         help="Build add_conversation_keys payload from stdin public_keys",
@@ -2053,6 +2108,11 @@ def main() -> None:
     )
     p_session.add_argument("--out-dir", default="", help="Where media upload parts go")
     p_session.add_argument("--part-bytes", type=_part_bytes, default=_MAX_PART_BYTES)
+    p_session.add_argument(
+        "--allow-raw-unicode",
+        action="store_true",
+        help="Allow literal Unicode escape sequences such as U0001F384 in text",
+    )
     sub.metavar = "{" + ",".join(name for name in sub.choices if name != "encrypt-media") + "}"
 
     args = parser.parse_args()
